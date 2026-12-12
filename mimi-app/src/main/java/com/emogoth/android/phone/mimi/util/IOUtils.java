@@ -27,6 +27,8 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 import android.util.Log;
 import android.webkit.MimeTypeMap;
@@ -53,6 +55,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Locale;
 
+import io.reactivex.Single;
 import io.reactivex.SingleObserver;
 import io.reactivex.android.schedulers.AndroidSchedulers;
 import io.reactivex.disposables.Disposable;
@@ -422,19 +425,40 @@ public class IOUtils {
     private static final String LOG_TAG = "IOUtils";
 
     public static void safeSaveFile(final Activity activity, final DocumentFile saveDir, final File localFile, final String saveFileName, final boolean showNotification) {
-        if (saveDir != null && saveDir.canWrite() && localFile != null && localFile.exists()) {
-            final DocumentFile potentialFile = saveDir.findFile(saveFileName);
-            if (potentialFile != null && potentialFile.exists()) {
-                final MaterialAlertDialogBuilder dialogBuilder = new MaterialAlertDialogBuilder(activity);
-                dialogBuilder.setTitle(R.string.copy_file)
-                        .setMessage(R.string.file_name_is_taken)
-                        .setNegativeButton(R.string.cancel, (dialog, which) -> dialog.dismiss())
-                        .setNeutralButton(R.string.overwrite, (dialog, which) -> saveFileWithRetry(saveDir, localFile, saveFileName, showNotification, ACTION_OVERWITE, 2))
-                        .setPositiveButton(R.string.rename, (dialog, which) -> saveFileWithRetry(saveDir, localFile, saveFileName, showNotification, ACTION_RENAME, 2))
-                        .show();
-            } else {
-                saveFileWithRetry(saveDir, localFile, saveFileName, showNotification, ACTION_OVERWITE, 2);
-            }
+        if (saveDir != null && saveDir.canWrite() && (localFile == null || !localFile.exists())) {
+            // The folder is fine; the media just hasn't finished downloading yet.
+            showToast(R.string.failed_to_save_file);
+        } else if (saveDir != null && saveDir.canWrite()) {
+            // findFile() lists the whole SAF folder, so never run it on the main thread.
+            Single.fromCallable(() -> saveDir.findFile(saveFileName) != null)
+                    .subscribeOn(Schedulers.io())
+                    .observeOn(AndroidSchedulers.mainThread())
+                    .subscribe(new SingleObserver<Boolean>() {
+                        @Override
+                        public void onSubscribe(Disposable d) {
+                        }
+
+                        @Override
+                        public void onSuccess(Boolean exists) {
+                            if (exists && !activity.isFinishing()) {
+                                final MaterialAlertDialogBuilder dialogBuilder = new MaterialAlertDialogBuilder(activity);
+                                dialogBuilder.setTitle(R.string.copy_file)
+                                        .setMessage(R.string.file_name_is_taken)
+                                        .setNegativeButton(R.string.cancel, (dialog, which) -> dialog.dismiss())
+                                        .setNeutralButton(R.string.overwrite, (dialog, which) -> saveFileInBackground(saveDir, localFile, saveFileName, showNotification, ACTION_OVERWITE))
+                                        .setPositiveButton(R.string.rename, (dialog, which) -> saveFileInBackground(saveDir, localFile, saveFileName, showNotification, ACTION_RENAME))
+                                        .show();
+                            } else if (!exists) {
+                                saveFileInBackground(saveDir, localFile, saveFileName, showNotification, ACTION_OVERWITE);
+                            }
+                        }
+
+                        @Override
+                        public void onError(Throwable e) {
+                            Log.e(LOG_TAG, "Error checking for existing document", e);
+                            showToast(R.string.failed_to_save_file);
+                        }
+                    });
         } else {
             final MaterialAlertDialogBuilder dialogBuilder = new MaterialAlertDialogBuilder(activity);
             dialogBuilder.setTitle(R.string.requesting_permissions)
@@ -451,6 +475,35 @@ public class IOUtils {
                     .setCancelable(true)
                     .show();
         }
+    }
+
+    private static void saveFileInBackground(final DocumentFile dir, final File filePath, final String saveFileName, final boolean showNotification, final int action) {
+        Single.fromCallable(() -> saveFileWithRetry(dir, filePath, saveFileName, showNotification, action, 2))
+                .subscribeOn(Schedulers.io())
+                .subscribe(new SingleObserver<Boolean>() {
+                    @Override
+                    public void onSubscribe(Disposable d) {
+                    }
+
+                    @Override
+                    public void onSuccess(Boolean success) {
+                        if (!success) {
+                            showToast(R.string.failed_to_save_file);
+                        }
+                    }
+
+                    @Override
+                    public void onError(Throwable e) {
+                        Log.e(LOG_TAG, "Error saving document", e);
+                        showToast(R.string.failed_to_save_file);
+                    }
+                });
+    }
+
+    private static void showToast(final int messageRes) {
+        new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(
+                MimiApplication.getInstance().getApplicationContext(),
+                messageRes, Toast.LENGTH_LONG).show());
     }
 
     public static boolean saveFileWithRetry(final DocumentFile dir, final File filePath, final String saveFileName, final boolean showNotification, final int action, final int retries) {
@@ -470,8 +523,6 @@ public class IOUtils {
             final DocumentFile saveDir = dir == null ? MimiUtil.getSaveDir() : dir;
             if (saveDir == null || !saveDir.canWrite() || filePath == null || !filePath.exists()
                     || TextUtils.isEmpty(saveFileName)) {
-                Toast.makeText(MimiApplication.getInstance().getApplicationContext(),
-                        R.string.failed_to_save_file, Toast.LENGTH_LONG).show();
                 return false;
             }
 
@@ -517,7 +568,7 @@ public class IOUtils {
             }
 
             final Context context = MimiApplication.getInstance().getApplicationContext();
-            Toast.makeText(context, R.string.file_saved, Toast.LENGTH_LONG).show();
+            showToast(R.string.file_saved);
             if (showNotification) {
                 final DocumentFile savedDocument = writeFile;
                 MimiUtil.scaleBitmap(filePath)

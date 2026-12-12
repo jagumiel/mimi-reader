@@ -334,9 +334,9 @@ class GalleryPager @JvmOverloads constructor(
         this.fullscreenListener = listener
     }
 
-    fun getLocalPathForPosition(position: Int): File {
-        val holder: GalleryPagerItemViewHolder = pager.findViewHolderForAdapterPosition(position) as GalleryPagerItemViewHolder
-        return holder.localPath
+    fun getLocalPathForPosition(position: Int): File? {
+        val holder = pager.findViewHolderForAdapterPosition(position) as? GalleryPagerItemViewHolder
+        return holder?.localPath
     }
 
     override fun fullScreen(enabled: Boolean) {

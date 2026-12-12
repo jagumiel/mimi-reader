@@ -298,6 +298,9 @@ class GalleryActivity2 : AppCompatActivity() {
                         galleryGrid?.invertSelection()
                     }
                     R.id.download -> {
+                        // Capture the selection now; it was previously only stored in onSaveInstanceState.
+                        viewModel.selectedItems = ArrayList(galleryGrid?.getSelectedItems()
+                                ?: Collections.emptyList())
                         chooseSaveLocation(REQUEST_CODE_BATCH_DOWNLOAD)
                     }
                 }
