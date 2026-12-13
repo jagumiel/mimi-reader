@@ -21,6 +21,7 @@ import androidx.work.Data;
 import androidx.work.ForegroundInfo;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
+import androidx.work.OutOfQuotaPolicy;
 import androidx.work.WorkManager;
 import androidx.work.WorkRequest;
 import androidx.work.Worker;
@@ -36,20 +37,33 @@ import com.emogoth.android.phone.mimi.util.MimiUtil;
 import com.emogoth.android.phone.mimi.util.MediaContract;
 import com.emogoth.android.phone.mimi.util.NotificationUtils;
 import com.emogoth.android.phone.mimi.viewmodel.ChanDataSource;
+import com.emogoth.android.phone.mimi.viewmodel.GalleryViewModel;
 import com.mimireader.chanlib.models.ChanPost;
 import com.mimireader.chanlib.models.ChanThread;
 import com.mimireader.chanlib.models.ErrorChanThread;
 
+import java.io.BufferedOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import okhttp3.Call;
 import okhttp3.Request;
@@ -69,11 +83,16 @@ public final class BatchDownloadWorker extends Worker {
     private static final String KEY_PROGRESS = "progress";
     private static final String KEY_COMPLETED = "completed";
     private static final String KEY_FAILED = "failed";
-    private static final int IO_BUFFER_SIZE = 8 * 1024;
+    private static final int IO_BUFFER_SIZE = 64 * 1024;
     private static final int MAX_ATTEMPTS = 3;
     private static final int BASE_NOTIFICATION_ID = 2100;
+    // Enough to hide per-file latency without hammering the media server.
+    private static final int MAX_PARALLEL_DOWNLOADS = 4;
 
-    private volatile Call currentCall;
+    private final Set<Call> activeCalls = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    // Fraction (0..1) of each file currently downloading, keyed by its filename.
+    private final Map<String, Double> inFlightProgress = new ConcurrentHashMap<>();
+    private final AtomicInteger finishedFiles = new AtomicInteger();
     private int lastProgress = -1;
 
     public BatchDownloadWorker(@NonNull Context appContext,
@@ -134,6 +153,10 @@ public final class BatchDownloadWorker extends Worker {
                 .addTag(WORK_TAG);
         if (initialDelayMillis > 0L) {
             request.setInitialDelay(initialDelayMillis, TimeUnit.MILLISECONDS);
+        } else {
+            // Start right away instead of whenever the scheduler gets to it. Expedited work
+            // cannot be delayed, so this only applies to immediate requests.
+            request.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
         }
         return request.build();
     }
@@ -193,44 +216,92 @@ public final class BatchDownloadWorker extends Worker {
 
         final boolean useOriginalFilename = MimiPrefs.userOriginalFilename(context);
         final List<ChanPost> posts = thread.getPosts();
-        int completed = 0;
-        int failed = 0;
-        boolean shouldRetry = false;
+        final int totalFiles = postIds.length;
 
+        // Posts that map to the same filename stay in one group and run one after another,
+        // so parallel downloads never write the same file at once.
+        final Map<String, List<ChanPost>> postsByFilename = new LinkedHashMap<>();
         for (ChanPost post : posts) {
             if (!selectedIds.contains(post.getNo())) {
                 continue;
             }
-            if (isStopped()) {
-                return Result.failure(resultData(completed, failed));
-            }
-
             final String extension = post.getExt();
             final String remoteName = useOriginalFilename
                     ? post.getFilename() + extension
                     : post.getTim() + extension;
             final String filename = sanitizeFilename(remoteName);
-            final String url = MediaContract.mediaUrl(
-                    MimiUtil.https() + context.getString(R.string.image_link), board, post);
-
-            final DownloadResult downloadResult = downloadFile(
-                    downloadPath, filename, url, post.getFsize(), completed, postIds.length);
-            if (downloadResult == DownloadResult.SUCCESS) {
-                completed++;
-            } else {
-                failed++;
-                shouldRetry = shouldRetry || downloadResult == DownloadResult.RETRY;
+            List<ChanPost> group = postsByFilename.get(filename);
+            if (group == null) {
+                group = new ArrayList<>();
+                postsByFilename.put(filename, group);
             }
-            publishProgress(completed + failed, postIds.length, 0L, 0L);
+            group.add(post);
         }
 
-        final int missing = Math.max(0, postIds.length - completed - failed);
-        failed += missing;
+        // Read the folder once for the whole batch; each finished file is added to this map.
+        final Map<String, Uri> children;
+        try {
+            children = new ConcurrentHashMap<>(IOUtils.childDocumentsByName(context, downloadPath));
+        } catch (RuntimeException error) {
+            Log.e(LOG_TAG, "Could not list download directory " + directoryUri, error);
+            return retryOrFail(0, totalFiles);
+        }
+
+        final File galleryCacheDir = new File(context.getCacheDir(), GalleryViewModel.DOWNLOAD_DIR);
+        final String imageBaseUrl = MimiUtil.https() + context.getString(R.string.image_link);
+        final AtomicInteger completedCount = new AtomicInteger();
+        final AtomicInteger failedCount = new AtomicInteger();
+        final AtomicBoolean shouldRetry = new AtomicBoolean();
+
+        final ExecutorService executor = Executors.newFixedThreadPool(
+                Math.max(1, Math.min(MAX_PARALLEL_DOWNLOADS, postsByFilename.size())));
+        final List<Future<?>> tasks = new ArrayList<>();
+        try {
+            for (final Map.Entry<String, List<ChanPost>> entry : postsByFilename.entrySet()) {
+                tasks.add(executor.submit(() -> {
+                    for (ChanPost post : entry.getValue()) {
+                        if (isStopped()) {
+                            return;
+                        }
+                        final String url = MediaContract.mediaUrl(imageBaseUrl, board, post);
+                        final DownloadResult downloadResult = downloadFile(
+                                downloadPath, children, galleryCacheFile(galleryCacheDir, post),
+                                entry.getKey(), url, post.getFsize(), totalFiles);
+                        if (downloadResult == DownloadResult.SUCCESS) {
+                            completedCount.incrementAndGet();
+                        } else {
+                            failedCount.incrementAndGet();
+                            if (downloadResult == DownloadResult.RETRY) {
+                                shouldRetry.set(true);
+                            }
+                        }
+                        finishedFiles.incrementAndGet();
+                        publishProgress(totalFiles);
+                    }
+                }));
+            }
+            for (Future<?> task : tasks) {
+                try {
+                    task.get();
+                } catch (ExecutionException error) {
+                    Log.e(LOG_TAG, "Unexpected error in batch download task", error.getCause());
+                    shouldRetry.set(true);
+                }
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            shouldRetry.set(true);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        final int completed = completedCount.get();
+        final int failed = failedCount.get() + Math.max(0, totalFiles - completed - failedCount.get());
 
         if (isStopped()) {
             return Result.failure(resultData(completed, failed));
         }
-        if (shouldRetry && getRunAttemptCount() + 1 < MAX_ATTEMPTS) {
+        if (shouldRetry.get() && getRunAttemptCount() + 1 < MAX_ATTEMPTS) {
             Log.w(LOG_TAG, "Retrying batch download; attempt=" + (getRunAttemptCount() + 1));
             return Result.retry();
         }
@@ -244,18 +315,34 @@ public final class BatchDownloadWorker extends Worker {
 
     @Override
     public void onStopped() {
-        final Call call = currentCall;
-        if (call != null) {
+        for (Call call : activeCalls) {
             call.cancel();
         }
         super.onStopped();
     }
 
+    /** Needed for expedited work on Android 11 and older, where it runs as a foreground service. */
+    @NonNull
+    @Override
+    public ForegroundInfo getForegroundInfo() {
+        return createForegroundInfo(0, true);
+    }
+
+    /** The file the gallery already downloaded for this post, if it is still cached. */
+    private static File galleryCacheFile(File galleryCacheDir, ChanPost post) {
+        final String tim = post.getTim();
+        if (TextUtils.isEmpty(tim)) {
+            return null;
+        }
+        return new File(galleryCacheDir, tim + MediaContract.normalizedExtension(post.getExt()));
+    }
+
     private DownloadResult downloadFile(DocumentFile directory,
+                                        Map<String, Uri> children,
+                                        File cachedFile,
                                         String filename,
                                         String url,
                                         long expectedLength,
-                                        int completedFiles,
                                         int totalFiles) {
         final String extension = MimeTypeMap.getFileExtensionFromUrl(filename)
                 .toLowerCase(Locale.ROOT);
@@ -264,9 +351,8 @@ public final class BatchDownloadWorker extends Worker {
             mimeType = "application/octet-stream";
         }
 
-        // One folder query per file; DocumentFile.findFile() queries every child's name each call.
+        // children is the batch's single folder listing, kept up to date as files finish.
         final Context context = getApplicationContext();
-        final Map<String, Uri> children = IOUtils.childDocumentsByName(context, directory);
         final Uri existingUri = children.get(filename);
         final DocumentFile existing = existingUri == null
                 ? null : DocumentFile.fromSingleUri(context, existingUri);
@@ -279,6 +365,7 @@ public final class BatchDownloadWorker extends Worker {
             if (!existing.delete()) {
                 return DownloadResult.FAILURE;
             }
+            children.remove(filename);
         }
 
         final String temporaryFilename = temporaryFilename(filename, extension);
@@ -289,16 +376,35 @@ public final class BatchDownloadWorker extends Worker {
             Log.w(LOG_TAG, "Could not remove stale temporary file " + temporaryFilename);
             return DownloadResult.RETRY;
         }
+        children.remove(temporaryFilename);
 
-        final DocumentFile target = directory.createFile(mimeType, temporaryFilename);
+        DocumentFile target = directory.createFile(mimeType, temporaryFilename);
         if (target == null) {
             return DownloadResult.FAILURE;
         }
 
+        // Already viewed in the gallery: copy the cached file instead of downloading it again.
+        if (cachedFile != null && cachedFile.isFile()
+                && isCompleteFile(cachedFile.length(), expectedLength)) {
+            if (IOUtils.copyFile(cachedFile, target.getUri())) {
+                return finalizeDownload(target, filename, expectedLength, children);
+            }
+            Log.w(LOG_TAG, "Could not copy cached " + filename + "; downloading it instead");
+            target.delete();
+            target = directory.createFile(mimeType, temporaryFilename);
+            if (target == null) {
+                return DownloadResult.FAILURE;
+            }
+        }
+
         try {
             final Request request = new Request.Builder().url(url).get().build();
-            currentCall = HttpClientFactory.getInstance().getDownloadClient().newCall(request);
-            try (Response response = currentCall.execute()) {
+            final Call call = HttpClientFactory.getInstance().getDownloadClient().newCall(request);
+            activeCalls.add(call);
+            if (isStopped()) {
+                call.cancel();
+            }
+            try (Response response = call.execute()) {
                 if (!response.isSuccessful()) {
                     target.delete();
                     return isRetryableHttpStatus(response.code())
@@ -328,8 +434,10 @@ public final class BatchDownloadWorker extends Worker {
                         return DownloadResult.FAILURE;
                     }
 
+                    // Buffer writes so each write to the document is 64 KB, not one Okio segment.
                     try (BufferedSource source = body.source();
-                         BufferedSink sink = Okio.buffer(Okio.sink(output))) {
+                         BufferedSink sink = Okio.buffer(Okio.sink(
+                                 new BufferedOutputStream(output, IO_BUFFER_SIZE)))) {
                         long bytesRead;
                         while ((bytesRead = source.read(sink.buffer(), IO_BUFFER_SIZE)) != -1L) {
                             if (isStopped()) {
@@ -337,8 +445,11 @@ public final class BatchDownloadWorker extends Worker {
                             }
                             bytesReadTotal += bytesRead;
                             sink.emitCompleteSegments();
-                            publishProgress(
-                                    completedFiles, totalFiles, bytesReadTotal, responseLength);
+                            if (responseLength > 0L) {
+                                inFlightProgress.put(filename, Math.min(1.0,
+                                        (double) bytesReadTotal / (double) responseLength));
+                                publishProgress(totalFiles);
+                            }
                         }
                         sink.flush();
                     }
@@ -352,21 +463,11 @@ public final class BatchDownloadWorker extends Worker {
                     return DownloadResult.RETRY;
                 }
             } finally {
-                currentCall = null;
+                activeCalls.remove(call);
+                inFlightProgress.remove(filename);
             }
 
-            if (!target.renameTo(filename)) {
-                Log.e(LOG_TAG, "Could not finalize temporary file " + target.getName());
-                target.delete();
-                return DownloadResult.RETRY;
-            }
-            if (!isCompleteFile(target.length(), expectedLength)) {
-                Log.e(LOG_TAG, "Finalized file has an unexpected size " + filename
-                        + "; actual=" + target.length() + ", expected=" + expectedLength);
-                target.delete();
-                return DownloadResult.RETRY;
-            }
-            return DownloadResult.SUCCESS;
+            return finalizeDownload(target, filename, expectedLength, children);
         } catch (IOException error) {
             Log.e(LOG_TAG, "Error downloading " + url, error);
             target.delete();
@@ -378,23 +479,44 @@ public final class BatchDownloadWorker extends Worker {
         }
     }
 
-    private void publishProgress(int completedFiles,
-                                 int totalFiles,
-                                 long currentBytes,
-                                 long currentLength) {
-        final double currentFraction = currentLength > 0L
-                ? Math.min(1.0, (double) currentBytes / (double) currentLength)
-                : 0.0;
+    /** Renames the finished temporary file to its real name and records it in the listing. */
+    private DownloadResult finalizeDownload(DocumentFile target,
+                                            String filename,
+                                            long expectedLength,
+                                            Map<String, Uri> children) {
+        if (!target.renameTo(filename)) {
+            Log.e(LOG_TAG, "Could not finalize temporary file " + target.getName());
+            target.delete();
+            return DownloadResult.RETRY;
+        }
+        if (!isCompleteFile(target.length(), expectedLength)) {
+            Log.e(LOG_TAG, "Finalized file has an unexpected size " + filename
+                    + "; actual=" + target.length() + ", expected=" + expectedLength);
+            target.delete();
+            return DownloadResult.RETRY;
+        }
+        children.put(filename, target.getUri());
+        return DownloadResult.SUCCESS;
+    }
+
+    // Called from several download threads at once.
+    private synchronized void publishProgress(int totalFiles) {
+        final int finished = finishedFiles.get();
+        double inFlight = 0.0;
+        for (Double fraction : inFlightProgress.values()) {
+            inFlight += fraction;
+        }
         final int progress = Math.min(100, (int) Math.round(
-                ((completedFiles + currentFraction) / Math.max(1, totalFiles)) * 100.0));
-        if (progress == lastProgress || (progress < 100 && progress % 2 != 0)) {
+                ((finished + inFlight) / Math.max(1, totalFiles)) * 100.0));
+        // Never move backwards: a file can leave inFlightProgress just before it is counted.
+        if (progress <= lastProgress || (progress < 100 && progress % 2 != 0)) {
             return;
         }
 
         lastProgress = progress;
         setProgressAsync(new Data.Builder()
                 .putInt(KEY_PROGRESS, progress)
-                .putInt(KEY_COMPLETED, completedFiles)
+                .putInt(KEY_COMPLETED, finished)
                 .build());
         setForegroundAsync(createForegroundInfo(progress, false));
     }

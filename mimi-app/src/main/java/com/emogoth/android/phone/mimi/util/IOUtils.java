@@ -30,6 +30,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.text.TextUtils;
 import android.util.Log;
@@ -427,32 +428,35 @@ public class IOUtils {
     private static final String LOG_TAG = "IOUtils";
 
     public static void safeSaveFile(final Activity activity, final DocumentFile saveDir, final File localFile, final String saveFileName, final boolean showNotification) {
-        if (saveDir != null && saveDir.canWrite() && (localFile == null || !localFile.exists())) {
+        final boolean writable = saveDir != null && saveDir.canWrite();
+        if (writable && (localFile == null || !localFile.exists())) {
             // The folder is fine; the media just hasn't finished downloading yet.
             showToast(R.string.failed_to_save_file);
-        } else if (saveDir != null && saveDir.canWrite()) {
-            // findFile() lists the whole SAF folder, so never run it on the main thread.
+        } else if (writable) {
+            // Listing the SAF folder is slow, so never run it on the main thread. The listing is
+            // reused by the save itself so the folder is only read once.
             final Context appContext = activity.getApplicationContext();
-            Single.fromCallable(() -> findFile(appContext, saveDir, saveFileName) != null)
+            Single.fromCallable(() -> childDocumentsByName(appContext, saveDir))
                     .subscribeOn(Schedulers.io())
                     .observeOn(AndroidSchedulers.mainThread())
-                    .subscribe(new SingleObserver<Boolean>() {
+                    .subscribe(new SingleObserver<Map<String, Uri>>() {
                         @Override
                         public void onSubscribe(Disposable d) {
                         }
 
                         @Override
-                        public void onSuccess(Boolean exists) {
+                        public void onSuccess(Map<String, Uri> existingNames) {
+                            final boolean exists = existingNames.containsKey(saveFileName);
                             if (exists && !activity.isFinishing()) {
                                 final MaterialAlertDialogBuilder dialogBuilder = new MaterialAlertDialogBuilder(activity);
                                 dialogBuilder.setTitle(R.string.copy_file)
                                         .setMessage(R.string.file_name_is_taken)
                                         .setNegativeButton(R.string.cancel, (dialog, which) -> dialog.dismiss())
-                                        .setNeutralButton(R.string.overwrite, (dialog, which) -> saveFileInBackground(saveDir, localFile, saveFileName, showNotification, ACTION_OVERWITE))
-                                        .setPositiveButton(R.string.rename, (dialog, which) -> saveFileInBackground(saveDir, localFile, saveFileName, showNotification, ACTION_RENAME))
+                                        .setNeutralButton(R.string.overwrite, (dialog, which) -> saveFileInBackground(saveDir, localFile, saveFileName, showNotification, ACTION_OVERWITE, existingNames))
+                                        .setPositiveButton(R.string.rename, (dialog, which) -> saveFileInBackground(saveDir, localFile, saveFileName, showNotification, ACTION_RENAME, existingNames))
                                         .show();
                             } else if (!exists) {
-                                saveFileInBackground(saveDir, localFile, saveFileName, showNotification, ACTION_OVERWITE);
+                                saveFileInBackground(saveDir, localFile, saveFileName, showNotification, ACTION_OVERWITE, existingNames);
                             }
                         }
 
@@ -480,8 +484,8 @@ public class IOUtils {
         }
     }
 
-    private static void saveFileInBackground(final DocumentFile dir, final File filePath, final String saveFileName, final boolean showNotification, final int action) {
-        Single.fromCallable(() -> saveFileWithRetry(dir, filePath, saveFileName, showNotification, action, 2))
+    private static void saveFileInBackground(final DocumentFile dir, final File filePath, final String saveFileName, final boolean showNotification, final int action, final Map<String, Uri> existingNames) {
+        Single.fromCallable(() -> saveFileWithRetry(dir, filePath, saveFileName, showNotification, action, 2, existingNames))
                 .subscribeOn(Schedulers.io())
                 .subscribe(new SingleObserver<Boolean>() {
                     @Override
@@ -529,11 +533,6 @@ public class IOUtils {
         return children;
     }
 
-    public static DocumentFile findFile(final Context context, final DocumentFile dir, final String name) {
-        final Uri uri = childDocumentsByName(context, dir).get(name);
-        return uri == null ? null : DocumentFile.fromSingleUri(context, uri);
-    }
-
     private static void showToast(final int messageRes) {
         new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(
                 MimiApplication.getInstance().getApplicationContext(),
@@ -541,21 +540,37 @@ public class IOUtils {
     }
 
     public static boolean saveFileWithRetry(final DocumentFile dir, final File filePath, final String saveFileName, final boolean showNotification, final int action, final int retries) {
+        return saveFileWithRetry(dir, filePath, saveFileName, showNotification, action, retries, null);
+    }
+
+    private static boolean saveFileWithRetry(final DocumentFile dir, final File filePath, final String saveFileName, final boolean showNotification, final int action, final int retries, final Map<String, Uri> existingNames) {
         boolean success = false;
         int count = 0;
 
         while (!success && count < retries) {
+            // Only the first attempt reuses the earlier listing; a retry re-reads the folder.
+            success = saveFile(dir, filePath, saveFileName, showNotification, action,
+                    count == 0 ? existingNames : null);
             count++;
-            success = saveFile(dir, filePath, saveFileName, showNotification, action);
         }
 
         return success;
     }
 
     public static boolean saveFile(final DocumentFile dir, final File filePath, final String saveFileName, final boolean showNotification, final int action) {
+        return saveFile(dir, filePath, saveFileName, showNotification, action, null);
+    }
+
+    /**
+     * @param knownNames a listing of the folder from {@link #childDocumentsByName} that was just
+     *                   taken by the caller (which also checked the folder is writable), or null
+     *                   to check and list the folder here.
+     */
+    private static boolean saveFile(final DocumentFile dir, final File filePath, final String saveFileName, final boolean showNotification, final int action, final Map<String, Uri> knownNames) {
         try {
             final DocumentFile saveDir = dir == null ? MimiUtil.getSaveDir() : dir;
-            if (saveDir == null || !saveDir.canWrite() || filePath == null || !filePath.exists()
+            if (saveDir == null || (knownNames == null && !saveDir.canWrite())
+                    || filePath == null || !filePath.exists()
                     || TextUtils.isEmpty(saveFileName)) {
                 return false;
             }
@@ -567,7 +582,8 @@ public class IOUtils {
                     ? saveFileName.substring(extensionIndex + 1) : "";
             final Context context = MimiApplication.getInstance().getApplicationContext();
             // One query for every name in the folder instead of one query per file per lookup.
-            final Map<String, Uri> existingNames = childDocumentsByName(context, saveDir);
+            final Map<String, Uri> existingNames = knownNames != null
+                    ? knownNames : childDocumentsByName(context, saveDir);
             String targetName = saveFileName;
             final Uri existingUri = existingNames.get(targetName);
             final DocumentFile existingFile = existingUri == null
@@ -700,6 +716,23 @@ public class IOUtils {
         final Context context = MimiApplication.getInstance().getApplicationContext();
         if (context == null) {
             return false;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Copy file descriptor to file descriptor so the kernel moves the bytes (sendfile/splice)
+            // instead of passing every chunk through Java buffers.
+            try (FileInputStream input = new FileInputStream(copyFrom);
+                 ParcelFileDescriptor output = context.getContentResolver().openFileDescriptor(copyTo, "w")) {
+                if (output == null) {
+                    Log.e(LOG_TAG, "Could not open destination document for writing");
+                    return false;
+                }
+                android.os.FileUtils.copy(input.getFD(), output.getFileDescriptor());
+                return true;
+            } catch (IOException | RuntimeException e) {
+                Log.e(LOG_TAG, "Error copying file", e);
+                return false;
+            }
         }
 
         try (InputStream input = new FileInputStream(copyFrom);
