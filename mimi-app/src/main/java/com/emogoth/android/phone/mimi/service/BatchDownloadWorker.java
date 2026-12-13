@@ -21,7 +21,6 @@ import androidx.work.Data;
 import androidx.work.ForegroundInfo;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
-import androidx.work.OutOfQuotaPolicy;
 import androidx.work.WorkManager;
 import androidx.work.WorkRequest;
 import androidx.work.Worker;
@@ -153,10 +152,6 @@ public final class BatchDownloadWorker extends Worker {
                 .addTag(WORK_TAG);
         if (initialDelayMillis > 0L) {
             request.setInitialDelay(initialDelayMillis, TimeUnit.MILLISECONDS);
-        } else {
-            // Start right away instead of whenever the scheduler gets to it. Expedited work
-            // cannot be delayed, so this only applies to immediate requests.
-            request.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
         }
         return request.build();
     }
@@ -319,13 +314,6 @@ public final class BatchDownloadWorker extends Worker {
             call.cancel();
         }
         super.onStopped();
-    }
-
-    /** Needed for expedited work on Android 11 and older, where it runs as a foreground service. */
-    @NonNull
-    @Override
-    public ForegroundInfo getForegroundInfo() {
-        return createForegroundInfo(0, true);
     }
 
     /** The file the gallery already downloaded for this post, if it is still cached. */
