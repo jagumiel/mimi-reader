@@ -24,11 +24,13 @@ import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.text.TextUtils;
 import android.util.Log;
 import android.webkit.MimeTypeMap;
@@ -430,7 +432,8 @@ public class IOUtils {
             showToast(R.string.failed_to_save_file);
         } else if (saveDir != null && saveDir.canWrite()) {
             // findFile() lists the whole SAF folder, so never run it on the main thread.
-            Single.fromCallable(() -> saveDir.findFile(saveFileName) != null)
+            final Context appContext = activity.getApplicationContext();
+            Single.fromCallable(() -> findFile(appContext, saveDir, saveFileName) != null)
                     .subscribeOn(Schedulers.io())
                     .observeOn(AndroidSchedulers.mainThread())
                     .subscribe(new SingleObserver<Boolean>() {
@@ -500,6 +503,37 @@ public class IOUtils {
                 });
     }
 
+    /**
+     * Lists a SAF directory's children (display name to document URI) in a single query.
+     * documentfile 1.0.0's findFile() runs a separate query for every child's name, which
+     * makes each lookup take seconds in folders with many files.
+     */
+    public static Map<String, Uri> childDocumentsByName(final Context context, final DocumentFile dir) {
+        final Map<String, Uri> children = new HashMap<>();
+        final Uri dirUri = dir.getUri();
+        final Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                dirUri, DocumentsContract.getDocumentId(dirUri));
+        try (Cursor cursor = context.getContentResolver().query(childrenUri, new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null) {
+                while (cursor.moveToNext()) {
+                    final String name = cursor.getString(1);
+                    if (name != null && !children.containsKey(name)) {
+                        children.put(name, DocumentsContract.buildDocumentUriUsingTree(
+                                dirUri, cursor.getString(0)));
+                    }
+                }
+            }
+        }
+        return children;
+    }
+
+    public static DocumentFile findFile(final Context context, final DocumentFile dir, final String name) {
+        final Uri uri = childDocumentsByName(context, dir).get(name);
+        return uri == null ? null : DocumentFile.fromSingleUri(context, uri);
+    }
+
     private static void showToast(final int messageRes) {
         new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(
                 MimiApplication.getInstance().getApplicationContext(),
@@ -531,18 +565,22 @@ public class IOUtils {
                     ? saveFileName.substring(0, extensionIndex) : saveFileName;
             final String fileExt = extensionIndex > 0
                     ? saveFileName.substring(extensionIndex + 1) : "";
+            final Context context = MimiApplication.getInstance().getApplicationContext();
+            // One query for every name in the folder instead of one query per file per lookup.
+            final Map<String, Uri> existingNames = childDocumentsByName(context, saveDir);
             String targetName = saveFileName;
-            DocumentFile existingFile = saveDir.findFile(targetName);
+            final Uri existingUri = existingNames.get(targetName);
+            final DocumentFile existingFile = existingUri == null
+                    ? null : DocumentFile.fromSingleUri(context, existingUri);
 
             if (existingFile != null && action == ACTION_CANCEL) {
                 return false;
             }
             if (action == ACTION_RENAME) {
                 int suffix = 1;
-                while (existingFile != null) {
+                while (existingNames.containsKey(targetName)) {
                     targetName = baseName + "(" + suffix + ")"
                             + (TextUtils.isEmpty(fileExt) ? "" : "." + fileExt);
-                    existingFile = saveDir.findFile(targetName);
                     suffix++;
                 }
             } else if (existingFile != null && !existingFile.delete()) {
@@ -567,7 +605,6 @@ public class IOUtils {
                 return false;
             }
 
-            final Context context = MimiApplication.getInstance().getApplicationContext();
             showToast(R.string.file_saved);
             if (showNotification) {
                 final DocumentFile savedDocument = writeFile;
@@ -672,7 +709,7 @@ public class IOUtils {
                 return false;
             }
 
-            final byte[] buffer = new byte[DEFAULT_BUFFER_SIZE];
+            final byte[] buffer = new byte[64 * 1024];
             int count;
             while ((count = input.read(buffer)) != EOF) {
                 output.write(buffer, 0, count);

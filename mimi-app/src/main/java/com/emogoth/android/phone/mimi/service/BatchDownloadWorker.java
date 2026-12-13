@@ -29,6 +29,7 @@ import androidx.work.WorkerParameters;
 import com.emogoth.android.phone.mimi.R;
 import com.emogoth.android.phone.mimi.activity.StartupActivity;
 import com.emogoth.android.phone.mimi.util.HttpClientFactory;
+import com.emogoth.android.phone.mimi.util.IOUtils;
 import com.emogoth.android.phone.mimi.util.NetworkError;
 import com.emogoth.android.phone.mimi.util.MimiPrefs;
 import com.emogoth.android.phone.mimi.util.MimiUtil;
@@ -45,6 +46,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -262,7 +264,12 @@ public final class BatchDownloadWorker extends Worker {
             mimeType = "application/octet-stream";
         }
 
-        final DocumentFile existing = directory.findFile(filename);
+        // One folder query per file; DocumentFile.findFile() queries every child's name each call.
+        final Context context = getApplicationContext();
+        final Map<String, Uri> children = IOUtils.childDocumentsByName(context, directory);
+        final Uri existingUri = children.get(filename);
+        final DocumentFile existing = existingUri == null
+                ? null : DocumentFile.fromSingleUri(context, existingUri);
         if (existing != null) {
             if (isCompleteFile(existing.length(), expectedLength)) {
                 return DownloadResult.SUCCESS;
@@ -275,7 +282,9 @@ public final class BatchDownloadWorker extends Worker {
         }
 
         final String temporaryFilename = temporaryFilename(filename, extension);
-        final DocumentFile staleTemporary = directory.findFile(temporaryFilename);
+        final Uri staleTemporaryUri = children.get(temporaryFilename);
+        final DocumentFile staleTemporary = staleTemporaryUri == null
+                ? null : DocumentFile.fromSingleUri(context, staleTemporaryUri);
         if (staleTemporary != null && !staleTemporary.delete()) {
             Log.w(LOG_TAG, "Could not remove stale temporary file " + temporaryFilename);
             return DownloadResult.RETRY;
