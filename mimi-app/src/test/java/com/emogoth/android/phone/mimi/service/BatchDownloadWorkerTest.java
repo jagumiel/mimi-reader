@@ -1,12 +1,100 @@
 package com.emogoth.android.phone.mimi.service;
 
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.io.File;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class BatchDownloadWorkerTest {
+    @Rule
+    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    @Test
+    public void bothDownloadsSucceedWhenRacingToCreateTheCacheDirectory() throws Exception {
+        final String path = new File(temporaryFolder.getRoot(), "batch_downloads/job").getPath();
+        // Holds each thread inside mkdirs() until both have seen that the directory is missing.
+        final CyclicBarrier bothSawItMissing = new CyclicBarrier(2);
+        final ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            final Future<Boolean> first = executor.submit(() ->
+                    BatchDownloadWorker.ensureDirectory(new RacingDirectory(path, bothSawItMissing)));
+            final Future<Boolean> second = executor.submit(() ->
+                    BatchDownloadWorker.ensureDirectory(new RacingDirectory(path, bothSawItMissing)));
+
+            assertTrue(first.get(10, TimeUnit.SECONDS));
+            assertTrue(second.get(10, TimeUnit.SECONDS));
+            assertTrue(new File(path).isDirectory());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void reportsFailureWhenTheCacheDirectoryCannotBeCreated() throws Exception {
+        final File blockingFile = temporaryFolder.newFile("batch_downloads");
+        assertFalse(BatchDownloadWorker.ensureDirectory(new File(blockingFile, "job")));
+    }
+
+    @Test
+    public void cleanupWaitsForDownloadsThatAreStillStopping() throws Exception {
+        final File cacheDir = new File(temporaryFolder.getRoot(), "batch_downloads/job");
+        final ExecutorService executor = startDownloadThatStopsSlowly(cacheDir);
+
+        assertTrue(BatchDownloadWorker.stopAndDeleteCache(executor, cacheDir, 10_000L));
+
+        assertTrue(executor.isTerminated());
+        assertFalse(cacheDir.exists());
+    }
+
+    @Test
+    public void cleanupStillWaitsWhenTheWorkerThreadIsInterrupted() throws Exception {
+        final File cacheDir = new File(temporaryFolder.getRoot(), "batch_downloads/job");
+        final ExecutorService executor = startDownloadThatStopsSlowly(cacheDir);
+
+        final boolean terminated;
+        final boolean interruptRestored;
+        Thread.currentThread().interrupt();
+        try {
+            terminated = BatchDownloadWorker.stopAndDeleteCache(executor, cacheDir, 10_000L);
+        } finally {
+            // Also clears the flag so it cannot leak into other tests.
+            interruptRestored = Thread.interrupted();
+        }
+
+        assertTrue(terminated);
+        assertTrue(interruptRestored);
+        assertFalse(cacheDir.exists());
+    }
+
+    /** Starts a task that, once cancelled, still writes one last file before it ends. */
+    private static ExecutorService startDownloadThatStopsSlowly(File cacheDir) throws Exception {
+        final CountDownLatch started = new CountDownLatch(1);
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        executor.submit(() -> {
+            started.countDown();
+            try {
+                Thread.sleep(30_000L);
+            } catch (InterruptedException cancelled) {
+                Thread.sleep(200L);
+            }
+            return BatchDownloadWorker.ensureDirectory(cacheDir)
+                    && new File(cacheDir, "late.part").createNewFile();
+        });
+        assertTrue(started.await(10, TimeUnit.SECONDS));
+        return executor;
+    }
+
     @Test
     public void retriesTransientHttpFailures() {
         assertTrue(BatchDownloadWorker.isRetryableHttpStatus(408));
@@ -66,5 +154,24 @@ public class BatchDownloadWorkerTest {
                 BatchDownloadWorker.temporaryFilename("download", ""));
         assertEquals("download.mimi-part",
                 BatchDownloadWorker.temporaryFilename("download", null));
+    }
+
+    private static final class RacingDirectory extends File {
+        private final CyclicBarrier barrier;
+
+        RacingDirectory(String path, CyclicBarrier barrier) {
+            super(path);
+            this.barrier = barrier;
+        }
+
+        @Override
+        public boolean mkdirs() {
+            try {
+                barrier.await(5, TimeUnit.SECONDS);
+            } catch (Exception error) {
+                throw new AssertionError(error);
+            }
+            return super.mkdirs();
+        }
     }
 }

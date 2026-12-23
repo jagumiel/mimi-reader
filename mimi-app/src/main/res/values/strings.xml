@@ -368,6 +368,10 @@
     <string name="percent_complete">%d%% complete</string>
     <string name="download_complete_success">Download Complete</string>
     <string name="download_complete_error">Error downloading</string>
+    <plurals name="batch_download_failed_count">
+        <item quantity="one">Error: %d file didn\'t download</item>
+        <item quantity="other">Error: %d files didn\'t download</item>
+    </plurals>
     <string name="batch_download">Batch Download</string>
     <string name="long_press_to_batch_download">Long press a thumbnail to start batch download mode</string>
     <string name="long_press_to_manage_boards">Long press an item on the list to manage the boards</string>
