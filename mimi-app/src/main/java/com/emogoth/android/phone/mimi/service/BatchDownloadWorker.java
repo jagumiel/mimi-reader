@@ -56,10 +56,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import okhttp3.Call;
@@ -89,7 +90,7 @@ public final class BatchDownloadWorker extends Worker {
     private static final int DOWNLOAD_LOOKAHEAD = MAX_PARALLEL_DOWNLOADS * 2;
     private static final String BATCH_CACHE_DIR = "batch_downloads";
     private static final long QUICK_RETRY_DELAY_MILLIS = 2_000L;
-    // Longest wait for cancelled downloads to finish before their cache directory is deleted.
+    // Bound the worker's wait; the executor owns cleanup even if it takes longer to stop.
     private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000L;
 
     private final Set<Call> activeCalls = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -250,7 +251,7 @@ public final class BatchDownloadWorker extends Worker {
 
         // Files download in parallel into private storage, then get written to the chosen folder
         // one at a time in thread order, so they land in the folder in the same order as the thread.
-        final ExecutorService executor = Executors.newFixedThreadPool(MAX_PARALLEL_DOWNLOADS);
+        final ExecutorService executor = newBatchExecutor(batchCacheDir, MAX_PARALLEL_DOWNLOADS);
         final List<Future<DownloadResult>> downloads = new ArrayList<>(selectedPosts.size());
         final List<File> localFiles = new ArrayList<>(selectedPosts.size());
         try {
@@ -339,8 +340,8 @@ public final class BatchDownloadWorker extends Worker {
             Thread.currentThread().interrupt();
         } finally {
             cancelActiveCalls();
-            if (!stopAndDeleteCache(executor, batchCacheDir, SHUTDOWN_TIMEOUT_MILLIS)) {
-                Log.w(LOG_TAG, "Batch downloads were still stopping when the cache was cleared");
+            if (!stopDownloads(executor, SHUTDOWN_TIMEOUT_MILLIS)) {
+                Log.w(LOG_TAG, "Batch cache cleanup deferred until the download threads stop");
             }
         }
 
@@ -428,14 +429,18 @@ public final class BatchDownloadWorker extends Worker {
         return new File(galleryCacheDir, tim + MediaContract.normalizedExtension(post.getExt()));
     }
 
-    /**
-     * Stops the download threads and waits for them before deleting the cache directory, so a
-     * download that is still stopping cannot put files back after the cleanup. Returns false if
-     * they did not finish in time; the directory is deleted either way.
-     */
-    static boolean stopAndDeleteCache(ExecutorService executor,
-                                      File cacheDir,
-                                      long timeoutMillis) {
+    static ExecutorService newBatchExecutor(File cacheDir, int parallelism) {
+        return new ThreadPoolExecutor(parallelism, parallelism, 0L, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>()) {
+            @Override
+            protected void terminated() {
+                deleteDirectory(cacheDir);
+            }
+        };
+    }
+
+    /** Stops downloads and waits up to the deadline for the executor to finish its cleanup. */
+    static boolean stopDownloads(ExecutorService executor, long timeoutMillis) {
         executor.shutdownNow();
         // awaitTermination() throws at once if this thread is already interrupted, so clear the
         // flag while waiting and restore it afterwards.
@@ -447,7 +452,6 @@ public final class BatchDownloadWorker extends Worker {
             interrupted = true;
             terminated = executor.isTerminated();
         }
-        deleteDirectory(cacheDir);
         if (interrupted) {
             Thread.currentThread().interrupt();
         }

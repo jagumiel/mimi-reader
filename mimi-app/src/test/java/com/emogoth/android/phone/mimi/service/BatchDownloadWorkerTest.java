@@ -51,7 +51,7 @@ public class BatchDownloadWorkerTest {
         final File cacheDir = new File(temporaryFolder.getRoot(), "batch_downloads/job");
         final ExecutorService executor = startDownloadThatStopsSlowly(cacheDir);
 
-        assertTrue(BatchDownloadWorker.stopAndDeleteCache(executor, cacheDir, 10_000L));
+        assertTrue(BatchDownloadWorker.stopDownloads(executor, 10_000L));
 
         assertTrue(executor.isTerminated());
         assertFalse(cacheDir.exists());
@@ -66,7 +66,7 @@ public class BatchDownloadWorkerTest {
         final boolean interruptRestored;
         Thread.currentThread().interrupt();
         try {
-            terminated = BatchDownloadWorker.stopAndDeleteCache(executor, cacheDir, 10_000L);
+            terminated = BatchDownloadWorker.stopDownloads(executor, 10_000L);
         } finally {
             // Also clears the flag so it cannot leak into other tests.
             interruptRestored = Thread.interrupted();
@@ -77,10 +77,44 @@ public class BatchDownloadWorkerTest {
         assertFalse(cacheDir.exists());
     }
 
+    @Test
+    public void cleanupStillRunsAfterTheWorkersWaitExpires() throws Exception {
+        final File cacheDir = temporaryFolder.newFolder("batch");
+        final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final ExecutorService executor = BatchDownloadWorker.newBatchExecutor(cacheDir, 1);
+        try {
+            Future<Boolean> lateWrite = executor.submit(() -> {
+                started.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        return false;
+                    }
+                } catch (InterruptedException stopped) {
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        return false;
+                    }
+                }
+                return BatchDownloadWorker.ensureDirectory(cacheDir)
+                        && new File(cacheDir, "late.part").createNewFile();
+            });
+            assertTrue(started.await(10, TimeUnit.SECONDS));
+            assertFalse(BatchDownloadWorker.stopDownloads(executor, 0L));
+            assertTrue(cacheDir.isDirectory());
+            release.countDown();
+            assertTrue(lateWrite.get(10, TimeUnit.SECONDS));
+            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+            assertFalse(cacheDir.exists());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     /** Starts a task that, once cancelled, still writes one last file before it ends. */
     private static ExecutorService startDownloadThatStopsSlowly(File cacheDir) throws Exception {
         final CountDownLatch started = new CountDownLatch(1);
-        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        final ExecutorService executor = BatchDownloadWorker.newBatchExecutor(cacheDir, 1);
         executor.submit(() -> {
             started.countDown();
             try {
