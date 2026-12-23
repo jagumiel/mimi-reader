@@ -119,6 +119,6 @@ The helper tests need Python 3; on Windows its command may be `python`. Device/e
 
 ## Credits and license
 
-Original application by [Eli Connelly (@econnelly)](https://github.com/econnelly), with historical commits under [@MimiReader](https://github.com/MimiReader). This continuation builds on [@Blatzar's fork](https://github.com/Blatzar/mimi-reader) and is maintained by [@jagumiel](https://github.com/jagumiel).
+Original application by [Eli Connelly (@econnelly)](https://github.com/econnelly), with historical commits under [@MimiReader](https://github.com/MimiReader). This continuation builds on [@Blatzar's fork](https://github.com/Blatzar/mimi-reader), includes batch-download fixes contributed by [@Samrwk99](https://github.com/Samrwk99), and is maintained by [@jagumiel](https://github.com/jagumiel).
 
 Mimi Reader is licensed under [Apache License 2.0](LICENSE). Original copyright notices are preserved. Third-party libraries and bundled components, including Ruffle, retain their own licenses; see the [bundled notices](mimi-app/src/main/res/raw/licenses.html) and [SBOM](docs/SBOM.md).

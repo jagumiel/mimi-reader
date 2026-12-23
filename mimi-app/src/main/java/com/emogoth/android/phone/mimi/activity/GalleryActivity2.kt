@@ -298,6 +298,9 @@ class GalleryActivity2 : AppCompatActivity() {
                         galleryGrid?.invertSelection()
                     }
                     R.id.download -> {
+                        // Capture the selection now; it was previously only stored in onSaveInstanceState.
+                        viewModel.selectedItems = ArrayList(galleryGrid?.getSelectedItems()
+                                ?: Collections.emptyList())
                         chooseSaveLocation(REQUEST_CODE_BATCH_DOWNLOAD)
                     }
                 }
@@ -381,8 +384,11 @@ class GalleryActivity2 : AppCompatActivity() {
         viewModel.galleryType = type
         viewModel.position = position
         viewModel.fullScreen = (type == GALLERY_TYPE_PAGER || type == GALLERY_TYPE_BOTH) && toolbar.visibility != View.VISIBLE
-        viewModel.selectedItems = ArrayList(galleryGrid?.getSelectedItems()
-                ?: Collections.emptyList())
+        // Don't let an empty grid wipe a selection captured for a batch download in progress.
+        val gridSelection = galleryGrid?.getSelectedItems() ?: Collections.emptyList()
+        if (gridSelection.isNotEmpty()) {
+            viewModel.selectedItems = ArrayList(gridSelection)
+        }
 
         viewModel.saveState(outState)
     }
