@@ -89,6 +89,8 @@ public final class BatchDownloadWorker extends Worker {
     private static final int DOWNLOAD_LOOKAHEAD = MAX_PARALLEL_DOWNLOADS * 2;
     private static final String BATCH_CACHE_DIR = "batch_downloads";
     private static final long QUICK_RETRY_DELAY_MILLIS = 2_000L;
+    // Longest wait for cancelled downloads to finish before their cache directory is deleted.
+    private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000L;
 
     private final Set<Call> activeCalls = Collections.newSetFromMap(new ConcurrentHashMap<>());
     // Fraction (0..1) of each file currently downloading, keyed by its filename.
@@ -336,8 +338,10 @@ public final class BatchDownloadWorker extends Worker {
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
         } finally {
-            executor.shutdownNow();
-            deleteDirectory(batchCacheDir);
+            cancelActiveCalls();
+            if (!stopAndDeleteCache(executor, batchCacheDir, SHUTDOWN_TIMEOUT_MILLIS)) {
+                Log.w(LOG_TAG, "Batch downloads were still stopping when the cache was cleared");
+            }
         }
 
         // Anything not saved counts as failed, including posts no longer in the thread.
@@ -356,10 +360,14 @@ public final class BatchDownloadWorker extends Worker {
 
     @Override
     public void onStopped() {
+        cancelActiveCalls();
+        super.onStopped();
+    }
+
+    private void cancelActiveCalls() {
         for (Call call : activeCalls) {
             call.cancel();
         }
-        super.onStopped();
     }
 
     /**
@@ -418,6 +426,32 @@ public final class BatchDownloadWorker extends Worker {
             return null;
         }
         return new File(galleryCacheDir, tim + MediaContract.normalizedExtension(post.getExt()));
+    }
+
+    /**
+     * Stops the download threads and waits for them before deleting the cache directory, so a
+     * download that is still stopping cannot put files back after the cleanup. Returns false if
+     * they did not finish in time; the directory is deleted either way.
+     */
+    static boolean stopAndDeleteCache(ExecutorService executor,
+                                      File cacheDir,
+                                      long timeoutMillis) {
+        executor.shutdownNow();
+        // awaitTermination() throws at once if this thread is already interrupted, so clear the
+        // flag while waiting and restore it afterwards.
+        boolean interrupted = Thread.interrupted();
+        boolean terminated;
+        try {
+            terminated = executor.awaitTermination(timeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException error) {
+            interrupted = true;
+            terminated = executor.isTerminated();
+        }
+        deleteDirectory(cacheDir);
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return terminated;
     }
 
     private static void deleteDirectory(File directory) {
@@ -497,7 +531,7 @@ public final class BatchDownloadWorker extends Worker {
         boolean success = false;
         try {
             final File parent = localFile.getParentFile();
-            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            if (parent != null && !ensureDirectory(parent)) {
                 Log.e(LOG_TAG, "Could not create batch cache directory " + parent);
                 return DownloadResult.SKIP;
             }
@@ -778,6 +812,14 @@ public final class BatchDownloadWorker extends Worker {
         final String leafName = normalized.substring(separator + 1);
         final String sanitized = leafName.trim();
         return sanitized.isEmpty() ? "download" : sanitized;
+    }
+
+    /**
+     * Creates the directory if needed. mkdirs() also returns false when another download thread
+     * created the directory first, so check again before treating that as a failure.
+     */
+    static boolean ensureDirectory(File directory) {
+        return directory.isDirectory() || directory.mkdirs() || directory.isDirectory();
     }
 
     static boolean isRetryableHttpStatus(int status) {
