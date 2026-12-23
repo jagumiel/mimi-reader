@@ -28,6 +28,7 @@ existing missing/blocked-handler error handling. No support response is promised
 | [Eli Connelly (@econnelly)](https://github.com/econnelly) | Original application author. |
 | [@MimiReader](https://github.com/MimiReader) | Eli's historical GitHub account, associated with inherited commits. |
 | [@Blatzar](https://github.com/Blatzar) | Immediate upstream fork; contributed centered replies. |
+| [@Samrwk99](https://github.com/Samrwk99) | Contributed fixes for saving files from Android, including batch-download cache handling and regression tests (PR #1). |
 | [@jagumiel](https://github.com/jagumiel) | Current fork maintenance and modernization. |
 | [@maestro12](https://github.com/maestro12) | Current GitHub fork-network source, not proof of original application authorship. |
 
